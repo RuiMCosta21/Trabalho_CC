@@ -9,7 +9,7 @@ class Subscriber:
         self.sub_id = sub_id
         self.config = config
 
-        broker_control = config.get('broker_control')
+        broker_control = config.get("broker_control")
         self.broker_ip, porta_str = broker_control.split(':')
         self.broker_port = int(porta_str)
 

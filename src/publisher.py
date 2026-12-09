@@ -3,21 +3,6 @@ import struct
 import time
 from packet import Packet
 
-# Tipos de pacote
-TYPE_CONNECT = 1   # Registo (TCP) / Dados (UDP)
-TYPE_CONNACK = 2
-TYPE_PUBLISH = 3   
-TYPE_PUBACK = 4        # Publish acknowledgment (QoS 1)
-TYPE_PUBREC = 5        # Publish received (QoS 2 delivery part 1)
-TYPE_PUBREL = 6        # Publish release (QoS 2 delivery part 2)
-TYPE_PUBCOMP = 7       # Publish complete (QoS 2 delivery part 3)
-TYPE_SUBSCRIBE = 8     # Subscribe request
-TYPE_SUBACK = 9        # Subscribe acknowledgment
-TYPE_UNSUBSCRIBE = 10  # Unsubscribe request
-TYPE_UNSUBACK = 11     # Unsubscribe acknowledgment
-TYPE_PORTSEND = 12     # Client to Server UDP Port send
-TYPE_PORTACK = 13      # Server to Client UDP Port ack
-
 
 class Publisher:
     def __init__(self, pub_id, config):
@@ -25,6 +10,17 @@ class Publisher:
         self.config = config
 
         broker_control = config.get('broker_control')
+
+        initial_publish = config.get('publish')
+        parts = initial_publish.split()
+        self.topic = parts[0]
+
+        self.options = {
+            key: int(value)
+            for parameter in parts[1:]
+            for key, value in [parameter.split("=", 1)]
+        }
+
         self.broker_ip, porta_str = broker_control.split(':')
         self.broker_port = int(porta_str)
 
@@ -39,24 +35,26 @@ class Publisher:
         # Pacote de registo, sem payload
         reg = Packet()
         reg.setPacketType(Packet.TYPE_CONNECT)
-        reg.setRole(Packet.ROLE_SUBSCRIBER)      # ou ROLE_PUBLISHER
+        reg.setRole(Packet.ROLE_PUBLISHER)      
         self.tcp_socket.sendall(reg.toBytes())
 
         # Resposta: cabeçalho (6 bytes) + porta UDP (2 bytes) no payload
         pkt = Packet.readFromSocket(self.tcp_socket)
         type = pkt.getPacketType()
-        if (type == TYPE_CONNACK):
+        if (type == Packet.TYPE_CONNACK):
             porta_udp_broker, = struct.unpack('!H', pkt.getPayload()[:2])
+            print("CONNACK recebido")
 
         self.tcp_socket.close()
         return porta_udp_broker
 
-    def _build_data_packet(self, seq_num, topico, message_id):
+    def _build_data_packet(self, seq_num, topico, qos, message_id):
         """Payload = seq (2 bytes) + "topico message_id" em UTF-8."""
         pkt = Packet()
-        pkt.setPacketType(TYPE_PUBLISH)
+        pkt.setPacketType(Packet.TYPE_PUBLISH)
+        pkt.setQoS(qos)
         pkt.setSeqNum(seq_num)
-        pkt.setPayload(struct.pack( f"{topico} {message_id}".encode('utf-8')))
+        pkt.setPayload(f"{topico} {message_id}".encode('utf-8'))
         return pkt
 
     def start(self):
@@ -69,11 +67,11 @@ class Publisher:
                 print(f"[PUB {self.pub_id}] A esperar {tempo_espera}s antes de começar a publicar...")
                 time.sleep(tempo_espera)
 
-            topico = self.config.get('publish').split()[0]
+            topico = self.topic
             message_id = "MSG-1"
             seq_num = 1
 
-            pacote_dados = self._build_data_packet(seq_num, topico, message_id).toBytes()
+            pacote_dados = self._build_data_packet(seq_num, topico, self.options.get("qos"), message_id).toBytes()
 
             # Log de envio
             with open(self.config.get('log', f'pub{self.pub_id}.log'), 'a') as f:
@@ -84,19 +82,24 @@ class Publisher:
             while True:
                 print(f"[PUB {self.pub_id}] A enviar pacote seq={seq_num}...")
                 udp_socket.sendto(pacote_dados, (self.broker_ip, porta_udp_broker))
-                try:
-                    dados_ack, _ = udp_socket.recvfrom(1024)
-                    ack = Packet.fromBytes(dados_ack)
-                    seq_ack = struct.unpack('!H', ack.getSeqNum())
 
-                    if ack.getPacketType() == TYPE_PUBACK and seq_ack == seq_num:
-                        print(f"[PUB {self.pub_id}] SUCESSO! Recebi ACK do Broker para seq={seq_num}.")
-                        break
+                try:
+                    dados_ack, origem = udp_socket.recvfrom(65535)
                 except socket.timeout:
-                    print(f"[PUB {self.pub_id}] Pacote perdido. A retransmitir seq={seq_num}...")
-                except ValueError:
-                    # Pacote inválido: ignora e volta a tentar
+                    print(f"[PUB {self.pub_id}] Timeout. A retransmitir seq={seq_num}...")
                     continue
+
+                print(f"[PUB {self.pub_id}] Recebi {len(dados_ack)} bytes de {origem}: {dados_ack.hex()}")
+                try:
+                    ack = Packet.fromBytes(dados_ack)
+                except ValueError as e:
+                    print(f"[PUB {self.pub_id}] Pacote inválido: {e}")
+                    continue
+
+                print(f"[PUB {self.pub_id}] {ack}")
+                if ack.getPacketType() == Packet.TYPE_PUBACK and ack.getSeqNum() == seq_num:
+                    print(f"[PUB {self.pub_id}] SUCESSO! ACK para seq={seq_num}.")
+                    break
 
             udp_socket.close()
         except Exception as e:

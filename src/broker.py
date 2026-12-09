@@ -17,6 +17,8 @@ class Broker:
         self.tcp_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.tcp_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
+        print(self.host)
+        print(self.data_port)
         self.udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp_socket.bind((self.host, self.data_port))
 
@@ -76,7 +78,7 @@ class Broker:
     def escutar_udp(self):
         print(f"[BROKER] À escuta de UDP na porta {self.data_port}...")
         while True:
-            dados, endereco_origem = self.udp_socket.recvfrom(65535)
+            dados, endereco_origem = self.udp_socket.recvfrom(1024)
 
             try:
                 pkt = Packet.fromBytes(dados)
@@ -113,11 +115,10 @@ class Broker:
 
                 print(f"[BROKER] Recebi pacote seq={seq_num} do Publicador. A enviar ACK...")
 
-                if qos_pub >= 1:
-                    resp = Packet()
-                    resp.setPacketType(Packet.TYPE_PUBACK)
-                    resp.setSeqNum(seq_num)
-                    self.udp_socket.sendto(resp.toBytes(), endereco_origem)
+                resp = Packet()
+                resp.setPacketType(Packet.TYPE_PUBACK)
+                resp.setSeqNum(seq_num)
+                self.udp_socket.sendto(resp.toBytes(), endereco_origem)
 
                 identificador_msg = (endereco_origem, seq_num)
                 with self.lock:

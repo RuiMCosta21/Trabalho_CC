@@ -1,4 +1,4 @@
-bind = 10.0.3.20
+bind = 10.0.4.10
 control_port = 7310
 data_port = 7311
 evict_after = 15
