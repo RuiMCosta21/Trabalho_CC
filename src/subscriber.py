@@ -12,11 +12,16 @@ class Subscriber:
         broker_control = config.get("broker_control")
         self.broker_ip, porta_str = broker_control.split(':')
         self.broker_port = int(porta_str)
+        self.duration = float(config.get("duration", 0))
 
-        subscribe_command = config.get('subscribe')
-        topic, qos = subscribe_command.split()
-        self.initial_topic = topic
-        self.qos = int(qos.split('=')[1])
+        raw_subs = config.get('subscribe', [])
+        if isinstance(raw_subs, str):
+            raw_subs = [raw_subs]
+
+        self.initial_subscriptions = []
+        for line in raw_subs:
+            topic, qos = line.split()
+            self.initial_subscriptions.append((topic, int(qos.split('=')[1])))
 
         self.tcp_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.seq_pedido = 0  # seq dos pedidos de controlo (SUBSCRIBE/UNSUBSCRIBE)
@@ -39,6 +44,8 @@ class Subscriber:
 
     def start(self):
         udp_socket = None
+        inicio = time.monotonic()
+        prazo_fim = (inicio + self.duration) if self.duration > 0 else None
         try:
             print(f"[SUB {self.sub_id}] A ligar ao Broker em {self.broker_ip}:{self.broker_port}...")
             self.tcp_socket.connect((self.broker_ip, self.broker_port))
@@ -75,45 +82,57 @@ class Subscriber:
                     continue
             if not confirmado:
                 raise ConnectionError("Broker não respondeu ao HELLO")
-            udp_socket.settimeout(None)             # o ciclo de receção bloqueia normalmente
             print(f"[SUB {self.sub_id}] HELLO confirmado pelo Broker.")
 
+            # --- SUBSCRIBE iniciais ---
+            for filtro, qos in self.initial_subscriptions:
+                self.subscrever(filtro, qos)
 
-            # --- SUBSCRIBE inicial (podes chamar subscrever() mais vezes) ---
-            self.subscrever(self.initial_topic, self.qos)
-
-            # A ligação TCP fica aberta, para permitir novas subscrições
+            # A ligação TCP fica aberta, para permitir futuras subscrições
 
             # --- Ciclo de receção UDP ---
             ficheiro_log = self.config.get('log', f'sub{self.sub_id}.log')
-            seqs_vistos = set()  # para não registar retransmissões do Broker duas vezes
+            mensagens_vistas_g2 = set()  # apenas usado em QoS 2 (exactly-once)
+            udp_socket.settimeout(0.5)
 
             while True:
-                dados, addr = udp_socket.recvfrom(65535)
+                if prazo_fim is not None and time.monotonic() >= prazo_fim:
+                    print(f"[SUB {self.sub_id}] Duração ({self.duration}s) atingida. A terminar...")
+                    break
+
+                try:
+                    dados, addr = udp_socket.recvfrom(65535)
+                except socket.timeout:
+                    continue
+
                 try:
                     pkt = Packet.fromBytes(dados)
                     if pkt.getPacketType() != Packet.TYPE_PUBLISH:
                         continue
                     seq_num = pkt.getSeqNum()
+                    qos = pkt.getQoS()
                     topico, msg_id = pkt.getPayload().decode('utf-8').split()
                 except ValueError:
                     continue  # pacote inválido (inclui UnicodeDecodeError)
 
-                # ACK 
+                # ACK sempre enviado para parar retransmissões do Broker
                 ack = Packet()
                 ack.setPacketType(Packet.TYPE_PUBACK)
                 ack.setSeqNum(seq_num)
                 udp_socket.sendto(ack.toBytes(), addr)
 
-                if seq_num in seqs_vistos:
-                    continue  # duplicado: já processado
-                seqs_vistos.add(seq_num)
+                if qos == 2:
+                    chave = (topico, msg_id)
+                    if chave in mensagens_vistas_g2:
+                        continue
+                    mensagens_vistas_g2.add(chave)
 
-                print(f"[SUB {self.sub_id}] Recebi Dados seq={seq_num}: Tópico={topico} ID={msg_id}")
+                print(f"[SUB {self.sub_id}] Recebi Dados seq={seq_num} QoS={qos}: Tópico={topico} ID={msg_id}")
 
                 timestamp_ms = int(time.time() * 1000)
                 with open(ficheiro_log, 'a') as f:
                     f.write(f"{timestamp_ms} {self.sub_id} {topico} {msg_id}\n")
+                    f.flush()
 
         except Exception as e:
             print(f"[ERRO] {e}")

@@ -5,8 +5,9 @@ def ler_configuracao(caminho_ficheiro):
         for linha in f:
             linha = linha.strip() # Remover espacos e paragrafos invisiveis do inicio e fim
             
-            # linha vazia ou começar com #, saltar para a proxima
-            if not linha or linha.startswith('#'):
+            # Remover comentários inline (# até ao fim da linha) e espaços
+            linha = linha.split('#', 1)[0].strip()
+            if not linha:
                 continue
                 
             if '=' in linha:
