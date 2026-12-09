@@ -1,0 +1,5 @@
+broker_control = 10.0.3.20:7310
+log = sub1.log
+duration = 60
+subscribe = north/station7/temperature qos=1
+at = 20 unsubscribe=north/station7/humidity
