@@ -1,3 +1,30 @@
+def parse_at(valor):
+    """Converte '20 unsubscribe=north/station7/humidity' num evento.
+
+    Também aceita extras, por exemplo '10 subscribe=north/* qos=2'.
+    """
+    partes = valor.split()
+    if len(partes) < 2:
+        raise ValueError(f"Linha 'at' inválida: '{valor}'")
+
+    evento = {'time': float(partes[0])}
+
+    acao, sep, topico = partes[1].partition('=')
+    if not sep or not topico:
+        raise ValueError(f"Ação inválida em 'at': '{partes[1]}'")
+    evento['action'] = acao
+    evento['topic'] = topico
+
+    # Parâmetros extra (ex.: qos=2)
+    for extra in partes[2:]:
+        chave, _, val = extra.partition('=')
+        evento[chave] = val
+    if 'qos' in evento:
+        evento['qos'] = int(evento['qos'])
+
+    return evento
+
+
 def ler_configuracao(caminho_ficheiro):
     config = {} # Cria um dicionário vazio
     
@@ -15,6 +42,11 @@ def ler_configuracao(caminho_ficheiro):
                 chave, valor = linha.split('=', 1)
                 chave = chave.strip()
                 valor = valor.strip()
+
+                # Eventos agendados: sempre uma lista de dicionários
+                if chave == 'at':
+                    config.setdefault('at', []).append(parse_at(valor))
+                    continue
                 
                 # Se a chave ja existir, guardar como uma lista
                 if chave in config:

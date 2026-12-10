@@ -1,6 +1,7 @@
 import socket
 import time
 import struct
+import threading
 from packet import Packet
 
 
@@ -12,7 +13,7 @@ class Subscriber:
         broker_control = config.get("broker_control")
         self.broker_ip, porta_str = broker_control.split(':')
         self.broker_port = int(porta_str)
-        self.duration = float(config.get("duration", 0))
+        self.duration = float(config.get("duration", 0))   # 0 = sem limite
 
         raw_subs = config.get('subscribe', [])
         if isinstance(raw_subs, str):
@@ -20,27 +21,74 @@ class Subscriber:
 
         self.initial_subscriptions = []
         for line in raw_subs:
-            topic, qos = line.split()
-            self.initial_subscriptions.append((topic, int(qos.split('=')[1])))
+            topic, qos = self._parse_subscribe(line)
+            self.initial_subscriptions.append((topic, qos))
+
+        # Eventos agendados ('at = 20 unsubscribe=...'), por ordem de tempo
+        self.eventos = sorted(config.get('at', []), key=lambda e: e['time'])
 
         self.tcp_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.seq_pedido = 0  # seq dos pedidos de controlo (SUBSCRIBE/UNSUBSCRIBE)
+        self.tcp_lock = threading.Lock()   # um pedido de cada vez no TCP
+        self.seq_pedido = 0
+
+
+    @staticmethod
+    def _parse_subscribe(texto):
+        """'north/* qos=2' -> ('north/*', 2). Sem qos, assume 1."""
+        partes = texto.split()
+        topico = partes[0]
+        qos = 1
+        for extra in partes[1:]:
+            chave, _, valor = extra.partition('=')
+            if chave == 'qos':
+                qos = int(valor)
+        if qos not in (1, 2):
+            raise ValueError("QoS tem de ser 1 ou 2")
+        return topico, qos
+
+
+    def _pedido(self, pkt_tipo, topico, ack_tipo, qos=None):
+        """Envia SUBSCRIBE/UNSUBSCRIBE e espera pelo ACK com o mesmo seq."""
+        with self.tcp_lock:
+            self.seq_pedido += 1
+            pkt = Packet()
+            pkt.setPacketType(pkt_tipo)
+            if qos is not None:
+                pkt.setQoS(qos)
+            pkt.setSeqNum(self.seq_pedido)
+            pkt.setPayload(topico)
+            self.tcp_socket.sendall(pkt.toBytes())
+
+            resp = Packet.readFromSocket(self.tcp_socket)
+            if resp.getPacketType() != ack_tipo or resp.getSeqNum() != self.seq_pedido:
+                raise ConnectionError(f"Resposta inválida ao pedido sobre '{topico}'")
+
 
     def subscrever(self, topico, qos):
-        """Envia um SUBSCRIBE pela ligação TCP e espera pelo SUBACK."""
-        self.seq_pedido += 1
-        sub = Packet()
-        sub.setPacketType(Packet.TYPE_SUBSCRIBE)
-        sub.setQoS(qos)
-        sub.setSeqNum(self.seq_pedido)
-        sub.setPayload(topico)
-        self.tcp_socket.sendall(sub.toBytes())
+        self._pedido(Packet.TYPE_SUBSCRIBE, topico, Packet.TYPE_SUBACK, qos)
+        print(f"[SUB {self.sub_id}] Subscrição do tópico {topico} (QoS {qos}) bem sucedida!")
 
-        resp = Packet.readFromSocket(self.tcp_socket)
-        if resp.getPacketType() == Packet.TYPE_SUBACK and resp.getSeqNum() == self.seq_pedido:
-            print(f"[SUB {self.sub_id}] Subscrição do tópico {topico} (QoS {qos}) bem sucedida!")
-        else:
-            raise ConnectionError(f"SUBACK inválido para o tópico {topico}")
+    def cancelar(self, topico):
+        self._pedido(Packet.TYPE_UNSUBSCRIBE, topico, Packet.TYPE_UNSUBACK)
+        print(f"[SUB {self.sub_id}] Subscrição do tópico {topico} cancelada!")
+
+
+    def _executar_eventos(self, t0):
+        for ev in self.eventos:
+            espera = t0 + ev['time'] - time.monotonic()
+            if espera > 0:
+                time.sleep(espera)
+            try:
+                if ev['action'] == 'subscribe':
+                    self.subscrever(ev['topic'], ev.get('qos', 1))
+                elif ev['action'] == 'unsubscribe':
+                    self.cancelar(ev['topic'])
+                else:
+                    print(f"[SUB {self.sub_id}] Ação desconhecida: {ev['action']}")
+            except Exception as e:
+                print(f"[SUB {self.sub_id}] Erro no evento {ev}: {e}")
+                return
+            
 
     def start(self):
         udp_socket = None
@@ -84,9 +132,15 @@ class Subscriber:
                 raise ConnectionError("Broker não respondeu ao HELLO")
             print(f"[SUB {self.sub_id}] HELLO confirmado pelo Broker.")
 
-            # --- SUBSCRIBE iniciais ---
-            for filtro, qos in self.initial_subscriptions:
-                self.subscrever(filtro, qos)
+            # --- Subscrições iniciais ---
+            for topico, qos in self.initial_subscriptions:
+                self.subscrever(topico, qos)
+
+            # --- Eventos agendados ---
+            if self.eventos:
+                t = threading.Thread(target=self._executar_eventos, args=(inicio,))
+                t.daemon = True
+                t.start()
 
             # A ligação TCP fica aberta, para permitir futuras subscrições
 

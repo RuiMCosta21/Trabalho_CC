@@ -3,3 +3,4 @@ log = pub1.log
 duration = 60
 start_after = 3
 publish = north/station7/temperature qos=1 count=10 rate=1
+publish = north/station7/humidity qos=2 count=100 rate=5
