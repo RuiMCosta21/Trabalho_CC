@@ -4,6 +4,9 @@ import threading
 import time
 from packet import Packet
 
+RETRANSMIT_INTERVAL = 2.0   # segundos sem ACK antes de reenviar
+TICK = 0.1                  # período de verificação do retransmissor
+
 
 class Publisher:
     def __init__(self, pub_id, config):
@@ -27,6 +30,8 @@ class Publisher:
                 for parameter in parts[1:]
                 for key, value in [parameter.split("=", 1)]
             }
+            if options['qos'] not in (1, 2):
+                raise ValueError("QoS tem de ser 1 ou 2")
             self.streams.append({
                 'topic': topic,
                 'qos': options['qos'],
@@ -35,14 +40,18 @@ class Publisher:
             })
 
         self.tcp_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.lock = threading.Lock()
-        self.acks_pendentes = {}  # seq_num -> threading.Event
+        self.lock = threading.Lock()          # protege pendentes e seq_atual
+        self.log_lock = threading.Lock()      # protege o ficheiro de log
+        self.pendentes = {}                   # seq -> [pacote_bytes, proximo_envio]
         self.seq_atual = 0
 
     def _proximo_seq(self):
         with self.lock:
-            self.seq_atual = (self.seq_atual % Packet.MAX_UINT16) + 1
-            return self.seq_atual
+            # Salta seqs ainda por confirmar (evita colisões após o wrap-around)
+            while True:
+                self.seq_atual = (self.seq_atual % Packet.MAX_UINT16) + 1
+                if self.seq_atual not in self.pendentes:
+                    return self.seq_atual
 
     def _register(self):
         """Regista o Publisher no Broker (TCP) e devolve a porta UDP."""
@@ -68,51 +77,50 @@ class Publisher:
         pkt.setPacketType(Packet.TYPE_PUBLISH)
         pkt.setQoS(qos)
         pkt.setSeqNum(seq_num)
-        pkt.setPayload(f"{topico} {message_id}".encode('utf-8'))
+        pkt.setPayload(f"{topico} {message_id}")
         return pkt
 
+    # ------------------------------------------------------------ threads auxiliares
     def _escutar_acks(self, udp_socket, stop_event):
+        """Remove da tabela de pendentes cada seq confirmado pelo Broker."""
         udp_socket.settimeout(0.5)
         while not stop_event.is_set():
             try:
-                dados_ack, _origem = udp_socket.recvfrom(65535)
+                dados, _origem = udp_socket.recvfrom(65535)
             except socket.timeout:
                 continue
             except OSError:
                 break
 
             try:
-                ack = Packet.fromBytes(dados_ack)
+                ack = Packet.fromBytes(dados)
             except ValueError:
                 continue
 
             if ack.getPacketType() == Packet.TYPE_PUBACK:
-                seq = ack.getSeqNum()
                 with self.lock:
-                    ev = self.acks_pendentes.get(seq)
-                if ev:
-                    ev.set()
+                    self.pendentes.pop(ack.getSeqNum(), None)
 
-    def _enviar_e_retransmitir(self, udp_socket, broker_addr, pacote_bytes, seq_num, stop_retrans_event):
-        with self.lock:
-            ev = self.acks_pendentes.get(seq_num)
-        if ev is None:
-            return
+    def _retransmitir(self, udp_socket, broker_addr, stop_event):
+        """Única thread de retransmissão: reenvia tudo o que está sem ACK há demasiado tempo."""
+        while not stop_event.is_set():
+            agora = time.monotonic()
+            with self.lock:
+                vencidos = []
+                for seq, entrada in self.pendentes.items():
+                    if entrada[1] <= agora:
+                        entrada[1] = agora + RETRANSMIT_INTERVAL
+                        vencidos.append((seq, entrada[0]))
 
-        while not stop_retrans_event.is_set():
-            try:
-                udp_socket.sendto(pacote_bytes, broker_addr)
-            except OSError:
-                break
-            if ev.wait(2.0):
-                break
-            if not stop_retrans_event.is_set():
-                print(f"[PUB {self.pub_id}] Timeout. A retransmitir seq={seq_num}...")
+            for seq, pacote in vencidos:
+                print(f"[PUB {self.pub_id}] Timeout. A retransmitir seq={seq}...")
+                try:
+                    udp_socket.sendto(pacote, broker_addr)
+                except OSError:
+                    return
+            stop_event.wait(TICK)
 
-        with self.lock:
-            self.acks_pendentes.pop(seq_num, None)
-
-    def _publicar_fluxo(self, stream_idx, stream, udp_socket, broker_addr, ficheiro_log, threads_retrans, stop_retrans_event):
+    def _publicar_fluxo(self, stream_idx, stream, udp_socket, broker_addr, ficheiro_log):
         topico = stream['topic']
         qos = stream['qos']
         count = stream['count']
@@ -121,37 +129,31 @@ class Publisher:
         inicio_fluxo = time.monotonic()
 
         for i in range(1, count + 1):
-            alvo = inicio_fluxo + (i - 1) * intervalo
-            espera = alvo - time.monotonic()
+            espera = inicio_fluxo + (i - 1) * intervalo - time.monotonic()
             if espera > 0:
                 time.sleep(espera)
 
             seq_num = self._proximo_seq()
             message_id = f"{self.pub_id}-{stream_idx}-{i}"
-            pacote_dados = self._build_data_packet(seq_num, topico, qos, message_id).toBytes()
+            pacote = self._build_data_packet(seq_num, topico, qos, message_id).toBytes()
 
-            ev = threading.Event()
+            # Regista como pendente antes de enviar, para o ACK nunca chegar "cedo demais"
             with self.lock:
-                self.acks_pendentes[seq_num] = ev
+                self.pendentes[seq_num] = [pacote, time.monotonic() + RETRANSMIT_INTERVAL]
 
-            # Log de envio (flush imediato)
-            with open(ficheiro_log, 'a') as f:
-                timestamp_ms = int(time.time() * 1000)
-                f.write(f"{timestamp_ms} {self.pub_id} {topico} {message_id}\n")
-                f.flush()
+            with self.log_lock:
+                with open(ficheiro_log, 'a') as f:
+                    f.write(f"{int(time.time() * 1000)} {self.pub_id} {topico} {message_id}\n")
 
-            t = threading.Thread(
-                target=self._enviar_e_retransmitir,
-                args=(udp_socket, broker_addr, pacote_dados, seq_num, stop_retrans_event),
-                daemon=True,
-            )
-            t.start()
-            threads_retrans.append(t)
+            try:
+                udp_socket.sendto(pacote, broker_addr)   # primeiro envio
+            except OSError:
+                return
 
+    # ------------------------------------------------------------ principal
     def start(self):
         udp_socket = None
         stop_event = threading.Event()
-        stop_retrans_event = threading.Event()
         try:
             porta_udp_broker = self._register()
             udp_socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -162,17 +164,17 @@ class Publisher:
                 print(f"[PUB {self.pub_id}] A esperar {tempo_espera}s antes de começar a publicar...")
                 time.sleep(tempo_espera)
 
-            t_acks = threading.Thread(target=self._escutar_acks, args=(udp_socket, stop_event), daemon=True)
-            t_acks.start()
+            threading.Thread(target=self._escutar_acks,
+                             args=(udp_socket, stop_event), daemon=True).start()
+            threading.Thread(target=self._retransmitir,
+                             args=(udp_socket, broker_addr, stop_event), daemon=True).start()
 
             ficheiro_log = self.config.get('log', f'pub{self.pub_id}.log')
-            threads_retrans = []
             threads_fluxo = []
-
             for idx, stream in enumerate(self.streams, start=1):
                 tf = threading.Thread(
                     target=self._publicar_fluxo,
-                    args=(idx, stream, udp_socket, broker_addr, ficheiro_log, threads_retrans, stop_retrans_event),
+                    args=(idx, stream, udp_socket, broker_addr, ficheiro_log),
                     daemon=True,
                 )
                 tf.start()
@@ -181,22 +183,20 @@ class Publisher:
             for tf in threads_fluxo:
                 tf.join()
 
-            # Drain: esperar no máximo `drain` segundos após a última publicação
-            drain = float(self.config.get('drain', 0))
-            prazo_drain = time.monotonic() + drain
-            for t in threads_retrans:
-                restante = prazo_drain - time.monotonic()
-                if restante <= 0:
-                    break
-                t.join(timeout=restante)
+            # Drain: espera até `drain` segundos que todos os ACKs cheguem
+            prazo_drain = time.monotonic() + float(self.config.get('drain', 0))
+            while time.monotonic() < prazo_drain:
+                with self.lock:
+                    if not self.pendentes:
+                        break
+                time.sleep(0.05)
 
-            stop_retrans_event.set()
-            stop_event.set()
-            print(f"[PUB {self.pub_id}] Terminado.")
+            with self.lock:
+                nao_confirmados = len(self.pendentes)
+            print(f"[PUB {self.pub_id}] Terminado ({nao_confirmados} sem ACK).")
         except Exception as e:
             print(f"[ERRO] {e}")
         finally:
-            stop_retrans_event.set()
             stop_event.set()
             if udp_socket:
                 udp_socket.close()
