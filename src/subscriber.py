@@ -53,7 +53,9 @@ class Subscriber:
             self.seq_pedido += 1
             pkt = Packet()
             pkt.setPacketType(pkt_tipo)
-            if qos is not None:
+            if pkt_tipo == Packet.TYPE_SUBSCRIBE:
+                if not qos:
+                    raise ValueError("QoS tem de ser 1 ou 2")
                 pkt.setQoS(qos)
             pkt.setSeqNum(self.seq_pedido)
             pkt.setPayload(topico)
