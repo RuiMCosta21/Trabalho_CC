@@ -7,9 +7,8 @@ import struct
 # +------+-------+--------------+---------------+----------------+
 # 
 # flags (low nibble of byte 0):
-#   bits 0-1 -> QoS (0, 1, 2)          only PUBLISH / SUBSCRIBE
-#   bit  2   -> role (0 pub, 1 sub)    only CONNECT
-#   bit  3   -> reserved
+#   bits 0-1 -> QoS (1, 2)             only PUBLISH / SUBSCRIBE
+#   bits 2-3 -> role (0 pub, 1 sub, 2 broker)  only CONNECT
 
 class Packet:
     HEADER_FORMAT = '!BBHH'   # tipo+flags, extra flags, seq, tamanho do payload
@@ -34,10 +33,12 @@ class Packet:
     # Papel do cliente no CONNECT
     ROLE_PUBLISHER = 0
     ROLE_SUBSCRIBER = 1
+    ROLE_BROKER = 2
 
     # Máscaras dos flags (nibble baixo do byte 0)
     _QOS_MASK = 0b0011
-    _ROLE_MASK = 0b0100
+    _ROLE_MASK = 0b1100
+    _ROLE_SHIFT = 2
 
     def __init__(self):
         self.__type_flags = 0       # tipo (4 bits) | flags (4 bits)
@@ -95,15 +96,12 @@ class Packet:
         # Definir primeiro o tipo do pacote
         if self.getPacketType() != self.TYPE_CONNECT:
             raise ValueError("Role only exists in CONNECT packets")
-        if role not in (self.ROLE_PUBLISHER, self.ROLE_SUBSCRIBER):
-            raise ValueError("Role must be ROLE_PUBLISHER or ROLE_SUBSCRIBER")
-        if role == self.ROLE_SUBSCRIBER:
-            self.__type_flags |= self._ROLE_MASK
-        else:
-            self.__type_flags &= ~self._ROLE_MASK & 0xFF
+        if role not in (self.ROLE_PUBLISHER, self.ROLE_SUBSCRIBER, self.ROLE_BROKER):
+            raise ValueError("Role must be ROLE_PUBLISHER, ROLE_SUBSCRIBER, or ROLE_BROKER")
+        self.__type_flags = (self.__type_flags & ~self._ROLE_MASK & 0xFF) | (role << self._ROLE_SHIFT)
 
     def getRole(self):
-        return self.ROLE_SUBSCRIBER if self.__type_flags & self._ROLE_MASK else self.ROLE_PUBLISHER
+        return (self.__type_flags & self._ROLE_MASK) >> self._ROLE_SHIFT
 
     # ------------------------------------------------------------ número de sequência
     def setSeqNum(self, seq_num):
